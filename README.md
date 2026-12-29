@@ -24,15 +24,51 @@ the robot dances there. No mdsix, no image support, no dignity. Just `printf` an
 
     sh docs/dance.sh        # you should read it first. you won't, but you should
 
+## Unfortunately, it is also useful
+
+This is an ordinary markdown file, in a terminal, with no browser anywhere nearby:
+
+![A design doc in the terminal, with a flowchart, inline and display math, a table, highlighted code and a warning](docs/useful.png)
+
+- **Mermaid**, 35 kinds of diagram, drawn natively. No Node, no headless Chrome hiding in the basement.
+- **LaTeX**, inline with the text and on its own line.
+- **Code** highlighted with [bat](https://github.com/sharkdp/bat)'s grammars, **tables** that fit, GitHub's alerts, footnotes and task lists.
+- **Your colours.** Diagrams, code and math all take your terminal's palette.
+- **Live.** Save the file in your editor and the page redraws, diagrams included. Search looks inside the diagrams too.
+
+Select a diagram and what you copy is its source, ready to paste into a pull request:
+
+![The flowchart, selected and tinted](docs/copy.png)
+
+```mermaid
+flowchart LR
+    A[Browser] -->|POST /order| B(API)
+    B --> C{Seen this key?}
+    C -->|yes| D[Return old receipt]
+    C -->|no| E[(Orders)]
+    E --> F[Charge card]
+    F --> G((Receipt))
+```
+
+GitHub draws that block in your browser. `mdsix github:redswoop/sixels` draws it in your terminal, along with this, which
+copies as LaTeX:
+
+$$\int_0^\infty e^{-x^2}\,dx = \frac{\sqrt{\pi}}{2}$$
+
+<details>
+<summary>More diagrams: sequence, state, gantt</summary>
+
+![Sequence, state and gantt diagrams in the terminal](docs/diagrams.png)
+
+</details>
+
 ## Frequently asked questions
 
 **Why?**
 The mouse selection didn't scroll. One thing led to another.
 
 **Is it any good as a markdown viewer?**
-Annoyingly, yes. Images, mermaid diagrams, LaTeX and big headings are all drawn inline, in your terminal's own colours,
-over sixel or kitty graphics. A diagram copies as its mermaid source, math copies as LaTeX, and wrapped lines are put back
-together. It has laid out all 2,424 markdown files on one developer's disk without crashing.
+Annoyingly, yes, see above. It has laid out all 2,424 markdown files on one developer's disk without crashing.
 
 **What's the ASCII art doing that a brightness ramp isn't?**
 Every cell is compared with the actual shape of every character *in your actual font*, so edges come out as `/ | _`
@@ -52,7 +88,7 @@ A person had the ideas and Claude did the typing, in one evening. Judge both acc
 
     git clone https://github.com/redswoop/sixels && cd sixels
     cargo build --release --workspace
-    target/release/mdsix docs/demo.md
+    target/release/mdsix docs/useful.md
 
 You need a terminal that shows pictures: foot, Ghostty, kitty, WezTerm, iTerm2, or xterm with `-ti vt340`. Tested in foot,
 Ghostty and xterm on Linux. macOS builds and passes its tests in CI, but nobody has sat in front of it yet. Old Macs want an
