@@ -1,0 +1,20 @@
+[package]
+name = "sixels"
+version = "0.1.0"
+edition = "2021"
+description = "A terminal inside your terminal, drawn entirely in sixels, that can do things a cell grid can't"
+
+[dependencies]
+vte = "0.15"
+fontdue = "0.9"
+ttf-parser = "0.25"
+png = "0.17"
+libc = "0.2"
+unicode-width = "0.2"
+flate2 = "1"
+base64 = "0.22"
+
+[profile.release]
+debug = 1
+[profile.dev]
+opt-level = 2
