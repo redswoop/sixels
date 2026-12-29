@@ -2,6 +2,7 @@
 name = "sixels"
 version = "0.1.0"
 edition = "2021"
+license = "MIT"
 description = "A terminal inside your terminal, drawn entirely in sixels, that can do things a cell grid can't"
 
 [dependencies]

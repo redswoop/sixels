@@ -2,6 +2,7 @@
 name = "mdsix"
 version = "0.1.0"
 edition = "2021"
+license = "MIT"
 description = "bat for markdown, with the pictures: images, mermaid and math inline in the terminal"
 
 [dependencies]

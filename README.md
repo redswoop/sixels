@@ -132,3 +132,5 @@ ligatures, OSC 8 links or kitty keyboard protocol. The robot has not been consul
 
 `cargo test --release --workspace` runs the tests. `scripts/shoot.sh` drives the real thing in a headless desktop and takes
 screenshots, which is how the pictures above were made. Architecture notes are in [CLAUDE.md](CLAUDE.md).
+
+MIT licensed. The robot is included.
