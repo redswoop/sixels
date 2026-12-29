@@ -1,0 +1,22 @@
+[package]
+name = "mdsix"
+version = "0.1.0"
+edition = "2021"
+description = "bat for markdown, with the pictures: images, mermaid and math inline in the terminal"
+
+[dependencies]
+sixels = { path = ".." }
+merman = { version = "0.14", features = ["parity-svg", "ascii"] }
+ratex-layout = "0.1"
+ratex-parser = "0.1"
+ratex-svg = { version = "0.1", features = ["embed-fonts"] }
+ratex-types = "0.1"
+resvg = "0.51"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
+pulldown-cmark = { version = "0.13", default-features = false }
+syntect = { version = "5.3", default-features = false, features = ["parsing", "regex-fancy"] }
+two-face = { version = "0.5", default-features = false, features = ["syntect-default-fancy"] }
+unicode-width = "0.2"
+unicode-segmentation = "1"
+base64 = "0.22"
+libc = "0.2"

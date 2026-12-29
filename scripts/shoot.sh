@@ -7,7 +7,7 @@ rm -f "$out/done" "$out/bytes.log"; run=$(mktemp -d); chmod 700 "$run"
 cat > "$run/sway.cfg" <<C
 output HEADLESS-1 resolution ${RES:-1600x1000}
 default_border none
-exec $term python3 $here/scripts/drive.py $script $out -- $here/target/release/sixels $* 2> $out/foot.log
+exec $term python3 $here/scripts/drive.py $script $out -- ${BIN:-$here/target/release/sixels} $* 2> $out/foot.log
 C
 env -u WAYLAND_DISPLAY -u DISPLAY -u SWAYSOCK XDG_RUNTIME_DIR="$run" WLR_BACKENDS=headless WLR_LIBINPUT_NO_DEVICES=1 \
   WLR_RENDERER=${WLR_RENDERER:-pixman} timeout ${T:-30} sway -c "$run/sway.cfg" > "$out/sway.log" 2>&1 &

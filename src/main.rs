@@ -1,22 +1,14 @@
 //! sixels: a terminal inside your terminal. Every glyph is a pixel we own, so the grid is optional.
-mod draw;
-mod scan;
-mod sixel;
-mod tty;
-mod vt;
+use sixels::{draw, host, scan, sixel, tty, vt};
 
 use draw::{blit_scaled, draw, Fonts, Metrics, View};
+use host::Host;
 use sixel::{mix, Canvas};
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::{Duration, Instant, SystemTime};
 use vt::{Row, Term};
 
-/// Rosé Pine, used when the outer terminal won't tell us its colours.
-const THEME: [u32; 18] = [
-    0x26233a, 0xeb6f92, 0x31748f, 0xf6c177, 0x9ccfd8, 0xc4a7e7, 0xebbcba, 0xe0def4, 0x6e6a86, 0xeb6f92, 0x31748f,
-    0xf6c177, 0x9ccfd8, 0xc4a7e7, 0xebbcba, 0xe0def4, 0xe0def4, 0x191724,
-];
 const USAGE: &str = "sixels: a terminal in your terminal, made of pixels
 
 usage: sixels [options] [command [args...]]
@@ -40,15 +32,6 @@ struct Snap {
     cur: Option<(usize, usize, u16)>,
     weight: usize,
     enter: bool,
-}
-
-struct Host {
-    cols: usize,
-    rows: usize,
-    cw: usize,
-    ch: usize,
-    kitty: bool,
-    pixel_mouse: bool,
 }
 
 struct Rewind {
@@ -153,8 +136,9 @@ fn main() {
         tty::restore(&saved);
         hook(i);
     }));
-    let code = match probe(proto) {
-        Ok((host, theme)) => run(host, theme, fonts, px, leader, &cmd),
+    let (host, theme) = host::probe(proto);
+    let code = match usable(&host) {
+        Ok(()) => run(host, theme, fonts, px, leader, &cmd),
         Err(e) => Err(e),
     };
     tty::restore(&saved);
@@ -167,86 +151,17 @@ fn main() {
 const RESET: &[u8] =
     b"\x1b_Ga=d,d=A,q=2\x1b\\\x1b[?2026l\x1b[?1003l\x1b[?1006l\x1b[?1016l\x1b[?1004l\x1b[?2004l\x1b[?1l\x1b>\x1b[?25h\x1b[?1049l";
 
-/// Ask the outer terminal who it is: graphics protocol, cell size, colours, pixel mouse.
-fn probe(proto: Option<bool>) -> Result<(Host, [u32; 18]), String> {
-    let mut q = b"\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[c\x1b[16t\x1b[?1016$p\x1b]10;?\x1b\\\x1b]11;?\x1b\\".to_vec();
-    (0..16).for_each(|i| q.extend(format!("\x1b]4;{i};?\x1b\\").bytes()));
-    q.extend(b"\x1b[5n");
-    tty::write_all(1, &q);
-    let (mut buf, mut theme, mut cell) = (vec![], THEME, (0, 0));
-    let (mut six, mut kit, mut pixel_mouse) = (false, false, false);
-    let end = Instant::now() + Duration::from_millis(1500);
-    'wait: while let Some(left) = end.checked_duration_since(Instant::now()) {
-        let mut p = libc::pollfd { fd: 0, events: libc::POLLIN, revents: 0 };
-        unsafe { libc::poll(&mut p, 1, left.as_millis() as i32 + 1) };
-        if p.revents == 0 {
-            break;
-        }
-        let mut b = [0; 4096];
-        let n = tty::read(0, &mut b);
-        if n <= 0 {
-            break;
-        }
-        buf.extend(&b[..n as usize]);
-        while let Some(n) = tty::token(&buf) {
-            let t: Vec<u8> = buf.drain(..n).collect();
-            let s = String::from_utf8_lossy(&t).to_string();
-            if s == "\x1b[0n" {
-                break 'wait;
-            } else if let Some(a) = s.strip_prefix("\x1b[?").and_then(|s| s.strip_suffix('c')) {
-                six = a.split(';').skip(1).any(|x| x == "4");
-            } else if s.starts_with("\x1b_Gi=31;OK") {
-                kit = true;
-            } else if let Some(a) = s.strip_prefix("\x1b[6;").and_then(|s| s.strip_suffix('t')) {
-                if let Some((h, w)) = a.split_once(';') {
-                    cell = (w.parse().unwrap_or(0), h.parse().unwrap_or(0));
-                }
-            } else if s.starts_with("\x1b[?1016;") {
-                pixel_mouse = matches!(s.as_bytes().get(8), Some(b'1' | b'2'));
-            } else if let Some((k, c)) = s.strip_prefix("\x1b]").and_then(|s| s.split_once(";rgb:")) {
-                let v: Vec<u32> = c
-                    .trim_end_matches(['\x07', '\x1b', '\\'])
-                    .split('/')
-                    .filter_map(|x| u32::from_str_radix(x.get(..2)?, 16).ok())
-                    .collect();
-                let slot = match k {
-                    "10" => Some(16),
-                    "11" => Some(17),
-                    _ => k.strip_prefix("4;").and_then(|n| n.parse::<usize>().ok()).filter(|n| *n < 16),
-                };
-                if let (Some(i), &[r, g, b]) = (slot, &v[..]) {
-                    theme[i] = r << 16 | g << 8 | b;
-                }
-            }
-        }
+fn usable(h: &Host) -> Result<(), String> {
+    Err(if !h.graphics {
+        "this terminal speaks neither sixel nor kitty graphics.\n  foot, xterm -ti vt340, WezTerm and Windows Terminal do sixel; Ghostty and kitty do kitty.\n  (--sixel or --kitty forces it anyway)"
+    } else if h.cw == 0 || h.ch == 0 {
+        "the terminal won't say how big its cells are in pixels"
+    } else if h.cols < 10 || h.rows < 4 {
+        "the window is too small"
+    } else {
+        return Ok(());
     }
-    let kitty = match proto {
-        Some(k) => k,
-        None if six => false,
-        None if kit => true,
-        None => {
-            return Err("this terminal speaks neither sixel nor kitty graphics.\n  foot, xterm -ti vt340, WezTerm and Windows Terminal do sixel; Ghostty and kitty do kitty.\n  (--sixel or --kitty forces it anyway)".into())
-        }
-    };
-    let mut host = Host { cols: 0, rows: 0, cw: cell.0, ch: cell.1, kitty, pixel_mouse };
-    measure(&mut host);
-    if host.cw == 0 || host.ch == 0 {
-        return Err("the terminal won't say how big its cells are in pixels".into());
-    }
-    if host.cols < 10 || host.rows < 4 {
-        return Err("the window is too small".into());
-    }
-    Ok((host, theme))
-}
-
-fn measure(h: &mut Host) {
-    let w = tty::host_size();
-    h.cols = w.ws_col as usize;
-    h.rows = w.ws_row as usize;
-    if w.ws_xpixel > 0 && w.ws_ypixel > 0 && w.ws_col > 0 && w.ws_row > 0 {
-        h.cw = (w.ws_xpixel / w.ws_col) as usize;
-        h.ch = (w.ws_ypixel / w.ws_row) as usize;
-    }
+    .into())
 }
 fn canvas_size(h: &Host) -> (usize, usize) {
     // The bottom row stays real text: it is our status line, and it stops sixels from scrolling the host.
@@ -425,6 +340,7 @@ fn ease(cur: &mut f32, to: f32, k: f32, eps: f32) {
 impl App {
     fn animating(&self) -> bool {
         self.scroll != self.scroll_to
+            || self.at_edge() != 0
             || !self.heat.is_empty()
             || match &self.mode {
                 Mode::Live => false,
@@ -444,7 +360,7 @@ impl App {
     }
 
     fn host_resized(&mut self) {
-        measure(&mut self.host);
+        self.host.measure();
         if self.host.cols < 10 || self.host.rows < 4 {
             return;
         }
@@ -1062,10 +978,28 @@ impl App {
         v
     }
 
+    /// Dragging a selection against the top or bottom of the window: 1 to scroll back, -1 forward, 0 neither.
+    fn at_edge(&self) -> i32 {
+        if !self.selecting || self.sel.is_none() || self.term.is_alt() {
+            0
+        } else if self.mouse.1 < self.m.ch / 2 && (self.scroll_to as i32) < self.term.hist.len() as i32 * self.m.ch {
+            1
+        } else if self.mouse.1 >= self.term.rows as i32 * self.m.ch - self.m.ch / 2 && self.scroll_to > 0.0 {
+            -1
+        } else {
+            0
+        }
+    }
+
     fn compose(&mut self) -> Canvas {
         let th = self.term.theme;
         let (w, h) = (self.w, self.h);
         let mut cv = Canvas::new(w, h, th[17]);
+        let edge = self.at_edge();
+        if edge != 0 {
+            self.scroll_by((edge * self.m.ch / 2) as f32);
+            self.sel = self.sel.map(|s| (s.0, self.at_mouse()));
+        }
         if self.scroll != self.scroll_to {
             let to = self.scroll_to;
             ease(&mut self.scroll, to, 0.35, 1.0);
@@ -1420,6 +1354,7 @@ fn screen_text(rows: &[Rc<Row>]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use host::THEME;
     fn term(cols: usize, rows: usize, s: &str) -> Term {
         let mut t = Term::new(cols, rows, 10, 20, THEME);
         feed(&mut t, s);

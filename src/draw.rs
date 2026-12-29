@@ -456,6 +456,9 @@ pub fn draw(
             if cell.img != 0 {
                 if let Some(im) = imgs.get(&cell.img) {
                     tile(cv, im, cell, m, x, y);
+                    if v.sel.iter().any(|s| s.0 == r && c >= s.1 && c < s.2) {
+                        cv.blend_rect(x, y, m.cw, m.ch, th[4], 80); // or a selected picture looks unselected
+                    }
                 }
                 continue;
             }

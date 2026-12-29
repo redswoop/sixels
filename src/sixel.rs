@@ -166,6 +166,44 @@ fn quantize(px: &[u32]) -> (Vec<u8>, Vec<u32>) {
 
 pub fn encode(px: &[u32], w: usize, h: usize) -> Vec<u8> {
     let (idx, pal) = quantize(px);
+    write(&idx, &pal, w, h)
+}
+/// For photos and gradients: slower and bulkier than `encode`, but without the banding.
+pub fn encode_dithered(px: &[u32], w: usize, h: usize) -> Vec<u8> {
+    let (mut idx, pal) = quantize(px);
+    // what the terminal will really show, since sixel channels are percentages
+    let shown: Vec<[i32; 3]> = pal.iter().map(|c| [16, 8, 0].map(|s| (((c >> s & 255) * 100 + 127) / 255 * 255 / 100) as i32)).collect();
+    if px.iter().zip(&idx).any(|(p, i)| pal[*i as usize] != *p) {
+        let mut near = vec![u16::MAX; 32768];
+        let (mut cur, mut next) = (vec![[0i32; 3]; w + 2], vec![[0i32; 3]; w + 2]);
+        for y in 0..h {
+            for x in 0..w {
+                let i = y * w + x;
+                if pal[idx[i] as usize] == px[i] {
+                    continue; // exact colours stay clean: flat areas and text edges get no noise
+                }
+                let want: [i32; 3] = std::array::from_fn(|c| ((px[i] >> (16 - 8 * c) & 255) as i32 + cur[x + 1][c] / 16).clamp(0, 255));
+                let n = &mut near[(want[0] >> 3 << 10 | want[1] >> 3 << 5 | want[2] >> 3) as usize];
+                if *n == u16::MAX {
+                    let d = |p: &[i32; 3]| (0..3).map(|c| (p[c] - (want[c] & !7) - 4).pow(2)).sum::<i32>();
+                    *n = (0..shown.len()).min_by_key(|&j| d(&shown[j])).unwrap() as u16;
+                }
+                idx[i] = *n as u8;
+                for c in 0..3 {
+                    let e = want[c] - shown[*n as usize][c];
+                    cur[x + 2][c] += e * 7;
+                    next[x][c] += e * 3;
+                    next[x + 1][c] += e * 5;
+                    next[x + 2][c] += e;
+                }
+            }
+            std::mem::swap(&mut cur, &mut next);
+            next.fill([0; 3]);
+        }
+    }
+    write(&idx, &pal, w, h)
+}
+fn write(idx: &[u8], pal: &[u32], w: usize, h: usize) -> Vec<u8> {
     let mut out = Vec::with_capacity(w * h / 8 + 1024);
     out.extend(b"\x1bP0;1;0q\"1;1;");
     num(&mut out, w);
@@ -249,6 +287,13 @@ fn run(out: &mut Vec<u8>, v: u8, n: usize) {
 
 /// Kitty graphics, for hosts such as Ghostty that never learned sixel.
 pub fn encode_kitty(px: &[u32], w: usize, h: usize, id: usize) -> Vec<u8> {
+    kitty(px, w, h, id, "a=T,C=1,p=1")
+}
+/// Send the pixels without showing them; place them later, as often as you like, with `a=p`.
+pub fn upload_kitty(px: &[u32], w: usize, h: usize, id: usize) -> Vec<u8> {
+    kitty(px, w, h, id, "a=t")
+}
+fn kitty(px: &[u32], w: usize, h: usize, id: usize, action: &str) -> Vec<u8> {
     let mut z = flate2::write::ZlibEncoder::new(vec![], flate2::Compression::fast());
     let rgb: Vec<u8> = px.iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8]).collect();
     z.write_all(&rgb).unwrap();
@@ -258,7 +303,7 @@ pub fn encode_kitty(px: &[u32], w: usize, h: usize, id: usize) -> Vec<u8> {
     for (i, part) in b.as_bytes().chunks(4096).enumerate() {
         let more = (i + 1 < n) as u8;
         if i == 0 {
-            write!(out, "\x1b_Ga=T,f=24,o=z,q=2,C=1,p=1,i={id},s={w},v={h},m={more};").unwrap();
+            write!(out, "\x1b_G{action},f=24,o=z,q=2,i={id},s={w},v={h},m={more};").unwrap();
         } else {
             write!(out, "\x1b_Gm={more};").unwrap();
         }
@@ -385,6 +430,16 @@ mod tests {
         let (dw, dh, d) = decode(&body(&encode(&px, w, h)), &[0; 18]);
         assert_eq!((dw, dh), (w, h));
         assert!(d.iter().zip(&px).all(|(a, b)| a & 0xffffff == *b && a >> 24 == 255));
+    }
+    #[test]
+    fn dither_keeps_the_average() {
+        let (w, h) = (300, 60);
+        let px: Vec<u32> = (0..w * h).map(|i| (100 + (i % w) as u32 / 3) << 16 | (90 + (i % w) as u32 / 4) << 8 | (i / w * 4) as u32).collect();
+        let (_, _, d) = decode(&body(&encode_dithered(&px, w, h)), &[0; 18]);
+        for c in [16, 8, 0] {
+            let sum = |v: &[u32]| v.iter().map(|p| (p >> c & 255) as i64).sum::<i64>() / v.len() as i64;
+            assert!((sum(&d) - sum(&px)).abs() <= 2);
+        }
     }
     #[test]
     fn roundtrip_photo() {
