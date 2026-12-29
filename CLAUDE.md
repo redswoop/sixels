@@ -72,12 +72,19 @@ pixels are produced by `Pics::pixels` when a row is first shown. Pictures are pa
 - Never lose content: anything that can't be drawn falls back to its source, with the reason.
 - Third-party renderers run inside `guard` (catches panics); `hush` silences ratex's stderr chatter.
 - Document text reaches the terminal, so control characters are stripped in layout. Keep it that way.
-- No network unless `--remote`.
+- Lists (outline, links, files, keys) are all one `Pick` in `nav.rs`. Anything needing more than the pager itself goes
+  through `todo` and `act`; `back` is the history.
+- No network unless `--remote`, a URL argument, or following a link on a downloaded page.
+- Documents are hostile. `sneaky` characters must reach neither terminal nor clipboard; sizes go through `sane`, files
+  through `slurp`, downloads through `fetch`; nesting is capped (`DEEP`, `deep`) because a stack overflow can't be caught.
+- `s` copies art as a script people will run: the document's file name is the only untrusted text in it (`art::script`).
 - Diagram colours come from `mermaid_theme`, built from the terminal palette. Code uses bat's grammars and Base16 theme.
 - mdsix encodes with `encode_dithered`; `sixels` uses plain `encode`, since it repaints at 60fps.
 
 ## Constraints that aren't obvious
 
+- It must run on a 2010 MacBook Air: baseline x86-64 only (no `target-cpu`), macOS 10.12, and caches via `budget`.
+  macOS has no `fc-match` or `pipe2`; CI is the only place that build is exercised.
 - Sixel strips must be whole host rows *and* whole 6px bands, or neighbouring images overlap. Tiles stay under 1000px
   wide because xterm refuses more.
 - The host's last row is never drawn on: a sixel there would scroll the host. It is the plain-text status line.

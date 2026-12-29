@@ -67,6 +67,7 @@ pub struct Layout<'a> {
     pub width: usize,
     pub max_rows: usize, // tallest an image may be
     pub big_heads: bool,
+    pub zoom: f32, // of pictures
     pub rows: Vec<Row>,
     pre: Vec<Pre>,
     block: usize,
@@ -80,6 +81,11 @@ fn dim() -> Style {
 }
 fn rgb(c: u32) -> Col {
     Col::Rgb((c >> 16) as u8, (c >> 8) as u8, c as u8)
+}
+
+/// Characters that change what the terminal does, or the order things appear to be in. Never shown, never copied.
+pub fn sneaky(c: char) -> bool {
+    c.is_control() || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
 }
 
 pub fn image_srcs(b: &[Block], out: &mut Vec<String>) {
@@ -109,7 +115,7 @@ pub fn image_srcs(b: &[Block], out: &mut Vec<String>) {
 
 impl<'a> Layout<'a> {
     pub fn new(pics: &'a mut Pics, graphics: bool, width: usize, max_rows: usize, big_heads: bool) -> Self {
-        Layout { pics, graphics, width, max_rows, big_heads, rows: vec![], pre: vec![], block: 0 }
+        Layout { pics, graphics, width, max_rows, big_heads, zoom: 1.0, rows: vec![], pre: vec![], block: 0 }
     }
     pub fn run(mut self, blocks: &[Block]) -> Vec<Row> {
         for (i, b) in blocks.iter().enumerate() {
@@ -244,6 +250,8 @@ impl<'a> Layout<'a> {
     }
     /// Stack a picture into rows, scaled down (never up) to fit.
     fn place(&mut self, s: &Src, w: f32, h: f32, max_rows: usize, center: bool, find: &str, head: bool) {
+        let z = if matches!(s, Src::Head(..)) { 1.0 } else { self.zoom };
+        let (w, h, max_rows) = (w * z, h * z, (max_rows as f32 * z.max(1.0)) as usize);
         let k = (self.avail() as f32 * self.pics.cw as f32 / w).min(max_rows as f32 * self.pics.ch as f32 / h).min(1.0);
         let id = self.pics.draw(s, w * k, h * k);
         let (cols, rows) = (self.pics.all[id].cols, self.pics.all[id].rows);
@@ -255,14 +263,17 @@ impl<'a> Layout<'a> {
     }
     fn mermaid(&mut self, code: &str) {
         let s = Src::Mermaid(code.to_string());
-        if !self.graphics {
+        if !self.graphics && !crate::pics::deep(code) {
             let art = std::panic::catch_unwind(|| merman::Renderer::new().render_ascii(code).map(|a| a.text.to_string()));
             if let Ok(Ok(a)) = art {
                 if a.lines().all(|l| l.width() <= self.avail()) {
-                    a.trim_end().lines().for_each(|l| self.text(l, Style::default()));
+                    a.trim_end().lines().for_each(|l| self.text(&l.replace(sneaky, ""), Style::default()));
                     return;
                 }
             }
+            return self.code("mermaid", code);
+        }
+        if !self.graphics {
             return self.code("mermaid", code);
         }
         match self.pics.natural(&s) {
@@ -273,7 +284,7 @@ impl<'a> Layout<'a> {
             }
             Err(e) => {
                 self.code("mermaid", code);
-                self.text(&format!("mermaid: {}", e.lines().next().unwrap_or("")), fg(1));
+                self.text(&format!("mermaid: {}", crate::nav::clip(e.lines().next().unwrap_or(""), self.avail().saturating_sub(9))), fg(1));
             }
         }
     }
@@ -337,7 +348,7 @@ impl<'a> Layout<'a> {
                     let st = Rc::new(st);
                     for g in t.graphemes(true) {
                         let space = g == " " || g == "\t" || g == "\n";
-                        if g.chars().any(|c| c.is_control()) && !space {
+                        if !space && g.chars().any(sneaky) {
                             continue; // no smuggling escape codes to the terminal
                         }
                         let k = if space { Kind::Space } else { Kind::Glyph(g.into()) };
@@ -422,7 +433,7 @@ impl<'a> Layout<'a> {
         let inner = w - 2;
         let on = |st: Style| Style { bg: Some(bg), ..st };
         let label = lang.width().min(inner);
-        let lang: String = lang.chars().filter(|c| !c.is_control()).take(label).collect();
+        let lang: String = lang.chars().filter(|c| !sneaky(*c)).take(label).collect();
         self.push(Line { spans: vec![(" ".repeat(w - lang.width() - 1), on(Style::default())), (lang.clone(), on(fg(8))), (" ".into(), on(Style::default()))], ..Default::default() }, "", false);
         self.rows.last_mut().unwrap().chrome = true;
         for line in crate::code::highlight(&lang, src) {
@@ -445,7 +456,7 @@ impl<'a> Layout<'a> {
                 for g in t.graphemes(true) {
                     let tab = " ".repeat(4 - n % 4);
                     let g = if g == "\t" { tab.as_str() } else { g };
-                    if g.chars().any(|c| c.is_control()) {
+                    if g.chars().any(sneaky) {
                         continue;
                     }
                     if n + g.width() > inner {
@@ -662,6 +673,21 @@ mod tests {
             for r in lay(md, w, true).0 {
                 assert!(r.text().width() <= w, "{w}: {:?}", r.text());
             }
+        }
+    }
+    #[test]
+    fn hostile() {
+        // nesting must cost neither the stack nor the text
+        let (r, _) = lay(&(">".repeat(50_000) + " still here"), 100, false);
+        assert!(r.iter().any(|r| r.text().contains("still here")));
+        lay(&"- ".repeat(20_000), 100, false);
+        // nothing that reaches the terminal or the clipboard may carry an escape code
+        let md = "a\u{1b}]0;x\u{7} \u{202e}b\n\n```mermaid\nflowchart LR\n A[\u{1b}[201~rm] --> B\n```\n\n$x\u{1b}[2J$ ![\u{1b}c](\u{9b}2J)\n\n```\n\u{9b}2J\n```";
+        for g in [true, false] {
+            let (r, p) = lay(md, 80, g);
+            assert!(!r.iter().any(|r| r.text().contains(sneaky)));
+            let t = crate::select::copy(&r, &p, crate::select::Sel::new((0, 0), (r.len() - 1, 999)), &mut |_, _| None);
+            assert!(!t.chars().any(|c| c != '\n' && c != '\t' && sneaky(c)), "{t:?}");
         }
     }
     #[test]

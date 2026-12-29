@@ -3,7 +3,7 @@ use image::{DynamicImage, ImageDecoder, RgbaImage};
 use resvg::{tiny_skia, usvg};
 use sixels::sixel::mix;
 use std::collections::HashMap;
-use std::io::Cursor;
+use std::io::{Cursor, Read};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver};
@@ -47,6 +47,7 @@ pub struct Pics {
     pub ch: usize,
     pub th: [u32; 18],
     pub base: PathBuf,
+    pub url: Option<String>, // the page came from here, so relative images do too
     pub remote: bool,
     pub sans: String,
     fonts: usvg::FontdbResolver,
@@ -55,6 +56,7 @@ pub struct Pics {
     pub all: Vec<Pic>,
     pub alts: HashMap<String, String>,
     pub paused: bool,
+    pub raw_names: bool, // sources are plain file names, not urls
 }
 
 const MAX_BYTES: u64 = 64 << 20;
@@ -109,7 +111,7 @@ impl Pics {
             .and_then(|o| String::from_utf8(o.stdout).ok())
             .filter(|s| !s.is_empty())
             .unwrap_or("DejaVu Sans".into());
-        Pics { cw, ch, th, base, remote, sans, fonts: usvg::FontdbResolver::system(), raw: HashMap::new(), done: HashMap::new(), all: vec![], alts: HashMap::new(), paused: false }
+        Pics { cw, ch, th, base, url: None, remote, sans, fonts: usvg::FontdbResolver::system(), raw: HashMap::new(), done: HashMap::new(), all: vec![], alts: HashMap::new(), paused: false, raw_names: false }
     }
     /// Forget everything drawn, e.g. when the cell size changes. `files`: also forget what was read from disk.
     pub fn clear(&mut self, files: bool) {
@@ -121,7 +123,7 @@ impl Pics {
     /// Read image files and their dimensions up front, in parallel.
     pub fn preload(&mut self, srcs: Vec<String>) {
         let todo: Vec<String> = srcs.into_iter().filter(|s| !self.raw.contains_key(&Src::File(s.clone()))).collect();
-        let me = (&self.base, self.remote);
+        let me = (&self.base, self.remote, self.url.as_deref(), self.raw_names);
         let next = std::sync::atomic::AtomicUsize::new(0);
         let got: Vec<(usize, Result<Loaded, String>)> = std::thread::scope(|s| {
             let hs: Vec<_> = (0..todo.len().min(8))
@@ -131,7 +133,7 @@ impl Pics {
                         loop {
                             let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                             let Some(src) = todo.get(i) else { return v };
-                            v.push((i, guard(|| load(src, me.0, me.1))));
+                            v.push((i, guard(|| if me.3 { slurp(&me.0.join(src)).and_then(|d| sort(d, src)) } else { load(src, me.0, me.1, me.2) })));
                         }
                     })
                 })
@@ -147,13 +149,20 @@ impl Pics {
         }
     }
     fn svg(&self, data: &[u8]) -> Result<Raw, String> {
-        let r = usvg::Resolvers { font: &self.fonts, ..Default::default() };
+        // An svg may not pull in other files (one could be /dev/zero), nor carry a picture we wouldn't open by itself.
+        let inner = usvg::ImageHrefResolver::default_data_resolver();
+        let image_href = usvg::ImageHrefResolver {
+            resolve_data: Box::new(move |mime, data, o, r| (mime == "image/svg+xml" || decoder(&data).is_ok_and(|d| sane(d.dimensions()).is_ok())).then(|| inner(mime, data, o, r)).flatten()),
+            resolve_string: Box::new(|_, _, _| None),
+        };
+        let r = usvg::Resolvers { font: &self.fonts, image_href };
         let opt = usvg::Options { font_family: self.sans.clone(), ..Default::default() };
         guard(|| usvg::Tree::from_data(data, &opt, &r).map(|t| Raw::Svg(Box::new(t))).map_err(|e| e.to_string()))
     }
     fn render(&self, s: &Src) -> Result<Raw, String> {
         match s {
             Src::File(_) => Err("not loaded".into()),
+            Src::Mermaid(c) | Src::Math(c, _) if c.len() > 100_000 || deep(c) => Err("too complicated".into()),
             Src::Mermaid(code) => {
                 let themed = self.mermaid_theme(code);
                 let svg = guard(|| merman::Renderer::new().render_svg(&themed).map(|o| o.svg().to_string()).map_err(|e| e.to_string()))?;
@@ -266,6 +275,13 @@ impl Pics {
         match &self.all[i].film {
             Film::Playing { reel, .. } => &reel.frames[f].0,
             _ => &self.all[i].px,
+        }
+    }
+    /// How long the picture runs: (frame, milliseconds).
+    pub fn reel(&self, i: usize) -> Vec<(usize, u64)> {
+        match &self.all[i].film {
+            Film::Playing { reel, .. } => reel.frames.iter().enumerate().map(|(i, f)| (i, f.1.as_millis() as u64)).collect(),
+            _ => vec![(0, 0)],
         }
     }
     /// Move the visible animations along. Says if any frame changed, and how soon to call again.
@@ -426,8 +442,8 @@ fn reel(data: &[u8], native: usize, fit: Fit, wanted: &Weak<()>) -> Result<Reel,
             (d.loop_count(), d.into_frames())
         }
     };
-    let batch = ((128 << 20) / native.max(1)).clamp(1, 12);
-    let max = (MAX_REEL / (fit.pw * fit.ph * 4)).max(2);
+    let batch = (sixels::budget(128 << 20) / native.max(1)).clamp(1, 12);
+    let max = (sixels::budget(MAX_REEL) / (fit.pw * fit.ph * 4)).max(2);
     let mut out: Vec<(Vec<u32>, Duration)> = vec![];
     let (mut n, mut step) = (0usize, 1usize);
     loop {
@@ -477,25 +493,67 @@ fn reel(data: &[u8], native: usize, fit: Fit, wanted: &Weak<()>) -> Result<Reel,
     Ok(Reel { frames: out, plays: match loops { LoopCount::Infinite => None, LoopCount::Finite(n) => Some(n.get()) } })
 }
 
+/// Brackets nested deeper than anyone means; the renderers recurse.
+pub fn deep(s: &str) -> bool {
+    let mut n = 0i32;
+    s.bytes().any(|b| {
+        n += match b { b'{' | b'[' | b'(' => 1, b'}' | b']' | b')' => -1, _ => 0 };
+        n = n.max(0);
+        n > 200
+    })
+}
+
 enum Loaded {
     Bitmap(Vec<u8>, u32, u32),
     Svg(Vec<u8>),
 }
 
-fn load(src: &str, base: &std::path::Path, remote: bool) -> Result<Loaded, String> {
+/// Decoding takes this much memory whatever the file's size, so refuse what the machine can't hold.
+fn sane((w, h): (u32, u32)) -> Result<(), String> {
+    let max = sixels::budget(128 << 20) as u64; // pixels: a quarter of a small machine's memory
+    if w as u64 * h as u64 > max { Err(format!("{w}x{h} is too big")) } else { Ok(()) }
+}
+/// Download, without trusting the server about the size.
+pub fn fetch(url: &str) -> Result<Vec<u8>, String> {
+    const MAX: u64 = 20_000_000;
+    let mut c = std::process::Command::new("curl")
+        .args(["-fsSL", "--max-time", "8", "--max-redirs", "5", "--proto", "=http,https", "--proto-redir", "=http,https", "--url", url])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|e| format!("curl: {e}"))?;
+    let mut v = vec![];
+    let r = c.stdout.take().unwrap().take(MAX + 1).read_to_end(&mut v);
+    if v.len() as u64 > MAX {
+        let _ = c.kill();
+        let _ = c.wait();
+        return Err("too big".into());
+    }
+    match (r, c.wait()) {
+        (Ok(_), Ok(s)) if s.success() => Ok(v),
+        _ => Err("download failed".into()),
+    }
+}
+/// A file from disk, but not a device, a pipe, or anything endless.
+pub fn slurp(path: &std::path::Path) -> Result<Vec<u8>, String> {
+    let m = std::fs::metadata(path).map_err(|_| "not found")?;
+    if !m.is_file() || m.len() > MAX_BYTES {
+        return Err("not a reasonable file".into());
+    }
+    let mut v = vec![];
+    std::fs::File::open(path).and_then(|f| f.take(MAX_BYTES).read_to_end(&mut v)).map_err(|e| e.to_string())?;
+    Ok(v)
+}
+
+fn load(src: &str, base: &std::path::Path, remote: bool, page: Option<&str>) -> Result<Loaded, String> {
+    let full = page.filter(|_| !src.starts_with("data:")).map(|p| crate::nav::join(p, src));
+    let src = full.as_deref().unwrap_or(src);
     let data = if src.starts_with("http://") || src.starts_with("https://") {
         if !remote {
             return Err("remote, use --remote".into());
         }
-        let o = std::process::Command::new("curl")
-            .args(["-fsSL", "--max-time", "8", "--max-filesize", "20000000", "--proto", "=http,https", "--proto-redir", "=http,https", "--url", src])
-            .stdin(std::process::Stdio::null())
-            .output()
-            .map_err(|e| format!("curl: {e}"))?;
-        if !o.status.success() {
-            return Err("download failed".into());
-        }
-        o.stdout
+        fetch(src)?
     } else if let Some(d) = src.strip_prefix("data:") {
         use base64::Engine;
         let (meta, body) = d.split_once(',').ok_or("bad data url")?;
@@ -508,18 +566,18 @@ fn load(src: &str, base: &std::path::Path, remote: bool) -> Result<Loaded, Strin
         let p = src.strip_prefix("file://").unwrap_or(src);
         let p = p.split(['?', '#']).next().unwrap_or(p);
         let path = base.join(String::from_utf8_lossy(&unescape(p)).as_ref());
-        let m = std::fs::metadata(&path).map_err(|_| "not found")?;
-        if !m.is_file() || m.len() > MAX_BYTES {
-            return Err("not a reasonable file".into());
-        }
-        std::fs::read(&path).map_err(|e| e.to_string())?
+        slurp(&path)?
     };
+    sort(data, src)
+}
+fn sort(data: Vec<u8>, src: &str) -> Result<Loaded, String> {
     let head = String::from_utf8_lossy(&data[..data.len().min(1024)]).to_string();
     if head.contains("<svg") || head.contains("<!DOCTYPE svg") || (head.trim_start().starts_with("<?xml") && src.contains(".svg")) {
         return Ok(Loaded::Svg(data));
     }
     let mut d = decoder(&data)?;
     let (w, h) = d.dimensions();
+    sane((w, h))?;
     use image::metadata::Orientation::*;
     let turned = matches!(d.orientation(), Ok(Rotate90 | Rotate270 | Rotate90FlipH | Rotate270FlipH));
     drop(d);
@@ -537,7 +595,7 @@ fn decode(data: &[u8]) -> Result<RgbaImage, String> {
     Ok(im.into_rgba8())
 }
 
-fn unescape(s: &str) -> Vec<u8> {
+pub fn unescape(s: &str) -> Vec<u8> {
     let b = s.as_bytes();
     let mut out = vec![];
     let mut i = 0;

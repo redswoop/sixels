@@ -129,7 +129,7 @@ pub struct Term {
 }
 
 const HIST_MAX: usize = 50_000;
-const IMG_BUDGET: usize = 512 << 20;
+const IMG_BUDGET: usize = 512 << 20; // less on small machines
 
 impl Term {
     pub fn new(cols: usize, rows: usize, cw: usize, ch: usize, theme: [u32; 18]) -> Term {
@@ -476,7 +476,7 @@ impl Term {
         self.next_img += 1;
         self.img_bytes += px.len() * 4;
         self.images.insert(id, Image { w, h, cw: self.cw, ch: self.ch, px });
-        while self.img_bytes > IMG_BUDGET && self.images.len() > 1 {
+        while self.img_bytes > crate::budget(IMG_BUDGET) && self.images.len() > 1 {
             let (_, im) = self.images.pop_first().unwrap();
             self.img_bytes -= im.px.len() * 4;
         }

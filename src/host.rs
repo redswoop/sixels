@@ -32,11 +32,11 @@ impl Host {
 /// Ask the outer terminal who it is: graphics protocol, cell size, colours, pixel mouse.
 /// `proto` forces kitty (true) or sixel (false). Needs raw mode; a cell size of 0 means it wouldn't say.
 pub fn probe(proto: Option<bool>) -> (Host, [u32; 18]) {
-    let mut q = b"\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[c\x1b[16t\x1b[?1016$p\x1b]10;?\x1b\\\x1b]11;?\x1b\\".to_vec();
+    let mut q = b"\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[c\x1b[16t\x1b[14t\x1b[?1016$p\x1b]10;?\x1b\\\x1b]11;?\x1b\\".to_vec();
     (0..16).for_each(|i| q.extend(format!("\x1b]4;{i};?\x1b\\").bytes()));
     q.extend(b"\x1b[5n");
     tty::write_all(1, &q);
-    let (mut buf, mut theme, mut cell) = (vec![], THEME, (0, 0));
+    let (mut buf, mut theme, mut cell, mut window) = (vec![], THEME, (0, 0), (0, 0));
     let (mut six, mut kit, mut pixel_mouse) = (false, false, false);
     let end = Instant::now() + Duration::from_millis(1500);
     'wait: while let Some(left) = end.checked_duration_since(Instant::now()) {
@@ -64,6 +64,8 @@ pub fn probe(proto: Option<bool>) -> (Host, [u32; 18]) {
                 if let Some((h, w)) = a.split_once(';') {
                     cell = (w.parse().unwrap_or(0), h.parse().unwrap_or(0));
                 }
+            } else if let Some((h, w)) = s.strip_prefix("\x1b[4;").and_then(|s| s.strip_suffix('t')).and_then(|a| a.split_once(';')) {
+                window = (w.parse().unwrap_or(0), h.parse().unwrap_or(0));
             } else if s.starts_with("\x1b[?1016;") {
                 pixel_mouse = matches!(s.as_bytes().get(8), Some(b'1' | b'2'));
             } else if let Some((k, c)) = s.strip_prefix("\x1b]").and_then(|s| s.split_once(";rgb:")) {
@@ -90,5 +92,8 @@ pub fn probe(proto: Option<bool>) -> (Host, [u32; 18]) {
         pixel_mouse,
     };
     host.measure();
+    if (host.cw == 0 || host.ch == 0) && host.cols > 0 && host.rows > 0 {
+        (host.cw, host.ch) = (window.0 / host.cols, window.1 / host.rows); // older iTerm2
+    }
     (host, theme)
 }

@@ -16,6 +16,30 @@ impl Art {
         let l: Vec<String> = self.rows.iter().map(|r| r.iter().map(|c| c.0).collect::<String>().trim_end().to_string()).collect();
         l.join("\n").trim_end().to_string()
     }
+    /// The chunk as arguments for `printf %b`, one per line, in colour if asked.
+    fn quoted(&self, parts: &[(usize, usize)], colour: bool) -> String {
+        let left = parts.iter().filter(|p| p.0 < p.1).map(|p| p.0).min().unwrap_or(0);
+        let mut out = String::new();
+        for (r, p) in self.rows.iter().zip(parts).filter(|(_, p)| p.0 < p.1) {
+            out += " '";
+            out += &" ".repeat(p.0 - left);
+            let mut was = None;
+            for &(c, col) in &r[p.0..p.1] {
+                let col = col & 0xe0e0e0 | 0x101010; // fewer colours, longer runs
+                if colour && c != ' ' && was != Some(col) {
+                    out += &format!("\\0033[38;2;{};{};{}m", col >> 16, col >> 8 & 255, col & 255);
+                    was = Some(col);
+                }
+                match c {
+                    '\'' => out += "'\\''",
+                    '\\' => out += "\\\\",
+                    c => out.push(c),
+                }
+            }
+            out += if colour { "\\0033[0m'" } else { "'" };
+        }
+        out
+    }
     /// Only the given columns of each row, still lined up with each other.
     pub fn chunk(&self, parts: &[(usize, usize)]) -> String {
         let on = |p: &&(usize, usize)| p.0 < p.1;
@@ -26,6 +50,33 @@ impl Art {
         }).collect();
         l.join("\n")
     }
+}
+
+/// A shell script that draws the chunk, or plays it if it moves. Plain text on purpose: whoever is handed it can read it.
+pub fn script(frames: &[(std::rc::Rc<Art>, u64)], parts: &[(usize, usize)], name: &str, most: usize) -> String {
+    // the name comes from the document, so it must not be able to end the comment
+    let name: String = name.chars().filter(|c| c.is_ascii_alphanumeric() || " ._-".contains(*c)).take(60).collect();
+    let high = parts.iter().filter(|p| p.0 < p.1).count();
+    let make = |colour: bool, step: usize| {
+        let mut s = format!("#!/bin/sh\n# {name}, as ASCII, by mdsix. {}\n", if frames.len() > 1 { "Ctrl-C stops it." } else { "" });
+        if frames.len() == 1 {
+            return s + "printf '%b\\n'" + &frames[0].0.quoted(parts, colour) + "\n";
+        }
+        s += "(trap 'printf \"\\033[0m\\033[?25h\"; exit 0' INT TERM\nprintf '\\033[?25l'\n";
+        s += &format!("f() {{ t=$1; shift; printf '%b\\n' \"$@\"; sleep \"$t\"; printf '\\033[{high}A'; }}\nwhile :; do\n");
+        for c in frames.chunks(step) {
+            let ms: u64 = c.iter().map(|f| f.1).sum();
+            s += &format!("f {}.{:03}{}\n", ms / 1000, ms % 1000, c[0].0.quoted(parts, colour));
+        }
+        s + "done)\n"
+    };
+    for (colour, step) in [(true, 1), (true, 2), (true, 3), (false, 1), (false, 2), (false, 4), (false, 8)] {
+        let s = make(colour, step);
+        if s.len() <= most {
+            return s;
+        }
+    }
+    make(false, frames.len().div_ceil(8).max(1))
 }
 
 /// Average an image's cells down to GW x GH samples each.
@@ -123,6 +174,20 @@ impl Artist {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn scripts_run() {
+        let nasty = r#"'\\ "$(touch /tmp/no)`%s!~"#;
+        let a = std::rc::Rc::new(Art { rows: vec![nasty.chars().map(|c| (c, 0xff8800)).collect(); 2] });
+        let parts = [(0, nasty.len()); 2];
+        let run = |s: &str, t: &str| {
+            let o = std::process::Command::new("sh").args(["-c", &format!("( {s} ) & p=$!; sleep {t}; kill $p 2>/dev/null; wait $p 2>/dev/null; true")]).output().unwrap();
+            String::from_utf8(o.stdout).unwrap()
+        };
+        assert_eq!(run(&script(&[(a.clone(), 0)], &parts, "x\nrm -rf", 50), "0.1"), format!("{nasty}\n{nasty}\n"));
+        assert!(!script(&[(a.clone(), 0)], &parts, "x\nrm -rf", 1 << 20).contains("\nrm"));
+        let film = script(&[(a.clone(), 20), (a, 20)], &parts, "x", 1 << 20);
+        assert!(film.contains("38;2;") && film.is_ascii() && !film.contains('\u{1b}'));
+    }
     #[test]
     fn shapes_and_shades() {
         let a = Artist::new().unwrap();

@@ -406,7 +406,10 @@ pub fn decode(d: &[u8], theme: &[u32; 18]) -> (usize, usize, Vec<u32>) {
             _ => {}
         }
     }
-    let (w, h) = (w.max(declared.0), rows.len().max(declared.1));
+    let (w0, h0) = (w, rows.len());
+    let (w, h) = (w.max(declared.0), h0.max(declared.1));
+    // a few bytes can declare a quarter of a gigabyte; only believe big sizes that come with pixels
+    let (w, h) = if w * h > 16 << 20 { (w0, h0) } else { (w, h) };
     let mut px = vec![0u32; w * h];
     for (y, r) in rows.iter().enumerate() {
         px[y * w..y * w + r.len()].copy_from_slice(r);

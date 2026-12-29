@@ -116,8 +116,12 @@ fn source(pics: &Pics, p: usize, alone: bool, art: Draw) -> String {
     }
 }
 
-/// The selection as text: wrapped lines rejoined, decoration dropped, pictures as their source.
+/// The selection as text. Copied sources can hold what the screen never showed, and pasting that into a shell runs it.
 pub fn copy(rows: &[Row], pics: &Pics, s: Sel, art: Draw) -> String {
+    raw(rows, pics, s, art).chars().filter(|c| matches!(c, '\n' | '\t') || !crate::layout::sneaky(*c)).collect()
+}
+/// Wrapped lines rejoined, decoration dropped, pictures as their source.
+fn raw(rows: &[Row], pics: &Pics, s: Sel, art: Draw) -> String {
     if let Some(b) = s.block {
         return tall(pics, s, b, true, art).trim_matches('\n').to_string();
     }

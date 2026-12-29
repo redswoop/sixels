@@ -51,7 +51,10 @@ struct Ctx {
     center: Vec<(String, bool)>, // open html containers, and whether they centre
     skip: Option<String>,        // inside <script>, <style>
     head: u32,                   // inside an html heading
+    depth: usize,
 }
+/// Quotes in lists in quotes... Beyond this, text is kept but structure isn't: every level costs stack.
+const DEEP: usize = 40;
 
 pub fn parse(src: &str) -> Vec<Block> {
     let o = Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS | Options::ENABLE_FOOTNOTES
@@ -84,6 +87,29 @@ impl Ctx {
 
     /// Blocks up to (not including) the end tag of whatever contains them.
     fn blocks(&mut self, e: &mut Evs) -> Vec<Block> {
+        if self.depth >= DEEP {
+            let (mut n, mut t) = (0usize, String::new());
+            while let Some(x) = e.next_if(|x| n > 0 || !matches!(x, Event::End(_))) {
+                match x {
+                    Event::Start(_) => n += 1,
+                    Event::End(_) => {
+                        n -= 1;
+                        if !t.ends_with(' ') {
+                            t.push(' ');
+                        }
+                    }
+                    Event::Text(x) | Event::Code(x) | Event::Html(x) | Event::InlineHtml(x) | Event::InlineMath(x) | Event::DisplayMath(x) => t += &x,
+                    _ => t.push(' '),
+                }
+            }
+            return vec![Block::Para(vec![Inl::Text(t.trim().into(), self.style())], false)];
+        }
+        self.depth += 1;
+        let b = self.shallow(e);
+        self.depth -= 1;
+        b
+    }
+    fn shallow(&mut self, e: &mut Evs) -> Vec<Block> {
         let mut out = vec![];
         loop {
             match e.peek() {

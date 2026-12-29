@@ -55,22 +55,29 @@ fn fc_match(pat: &str) -> Option<String> {
     let s = String::from_utf8(o.stdout).ok()?;
     (!s.is_empty()).then_some(s)
 }
-fn load(path: &str) -> Option<fontdue::Font> {
-    fontdue::Font::from_bytes(std::fs::read(path).ok()?, fontdue::FontSettings::default()).ok()
+fn load(path: &str, index: u32) -> Option<fontdue::Font> {
+    fontdue::Font::from_bytes(std::fs::read(path).ok()?, fontdue::FontSettings { collection_index: index, ..Default::default() }).ok()
 }
+/// Macs have no fontconfig. Menlo.ttc holds regular, bold, italic and bold italic, in that order.
+const MAC_MONO: [&str; 4] = ["/System/Library/Fonts/Menlo.ttc", "/System/Library/Fonts/SFNSMono.ttf", "/System/Library/Fonts/Supplemental/Courier New.ttf", "/Library/Fonts/Courier New.ttf"];
+const MAC_EMOJI: &str = "/System/Library/Fonts/Apple Color Emoji.ttc";
 
 impl Fonts {
     pub fn new(family: &str) -> Result<Fonts, String> {
         let mut main = vec![];
         for st in ["", ":bold", ":italic", ":bold:italic"] {
-            let p = fc_match(&format!("{family}{st}")).ok_or("fc-match found no font")?;
-            match load(&p) {
+            let Some(p) = fc_match(&format!("{family}{st}")) else {
+                let f = MAC_MONO.iter().find_map(|p| load(p, main.len() as u32).or_else(|| load(p, 0)));
+                main.push(f.ok_or("no monospace font found (is fontconfig installed?)")?);
+                continue;
+            };
+            match load(&p, 0) {
                 Some(f) => main.push(f),
                 None if !main.is_empty() => main.push(main[0].clone()),
                 None => return Err(format!("can't load font {p}")),
             }
         }
-        let emoji = fc_match("emoji").and_then(|p| std::fs::read(p).ok());
+        let emoji = fc_match("emoji").or_else(|| Some(MAC_EMOJI.into())).and_then(|p| std::fs::read(p).ok());
         Ok(Fonts { main, extra: vec![], loaded: HashMap::new(), by_char: HashMap::new(), emoji, cache: HashMap::new() })
     }
     pub fn metrics(&self, px: f32) -> Metrics {
@@ -93,7 +100,7 @@ impl Fonts {
             let i = match self.loaded.get(&p) {
                 Some(&i) => i,
                 None => {
-                    let Some(f) = load(&p) else { continue };
+                    let Some(f) = load(&p, 0) else { continue };
                     self.extra.push(f);
                     self.loaded.insert(p, self.extra.len() - 1);
                     self.extra.len() - 1

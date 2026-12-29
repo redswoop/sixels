@@ -13,7 +13,11 @@ extern "C" fn on_signal(sig: i32) {
 pub fn signals() -> i32 {
     unsafe {
         let mut p = [0; 2];
-        libc::pipe2(p.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK);
+        libc::pipe(p.as_mut_ptr()); // not pipe2, which macOS lacks
+        for fd in p {
+            libc::fcntl(fd, libc::F_SETFL, libc::O_NONBLOCK);
+            libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+        }
         PIPE_W.store(p[1], Ordering::Relaxed);
         for s in [libc::SIGWINCH, libc::SIGTERM, libc::SIGHUP, libc::SIGINT] {
             libc::signal(s, on_signal as extern "C" fn(i32) as usize);
@@ -65,8 +69,8 @@ pub fn spawn(cmd: &[String], cols: usize, rows: usize, cw: usize, ch: usize) -> 
     argv.push(std::ptr::null());
     unsafe {
         let mut fd = 0;
-        let size = ws(cols, rows, cw, ch);
-        let pid = libc::forkpty(&mut fd, std::ptr::null_mut(), std::ptr::null(), &size);
+        let mut size = ws(cols, rows, cw, ch);
+        let pid = libc::forkpty(&mut fd, std::ptr::null_mut(), std::ptr::null_mut(), &mut size);
         if pid == 0 {
             for s in [libc::SIGPIPE, libc::SIGINT, libc::SIGTERM, libc::SIGHUP, libc::SIGWINCH] {
                 libc::signal(s, libc::SIG_DFL);

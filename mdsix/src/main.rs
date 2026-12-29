@@ -2,6 +2,7 @@
 mod art;
 mod code;
 mod layout;
+mod nav;
 mod parse;
 mod pics;
 mod select;
@@ -9,13 +10,14 @@ mod select;
 use layout::{Layout, Row};
 use parse::{Block, Style};
 use pics::{Pics, Src};
+use nav::{Go, Pick};
 use select::{Sel, Spot};
 use sixels::host::{self, Host};
 use sixels::vt::Col;
 use sixels::{sixel, tty};
 use std::collections::{HashMap, HashSet};
 use std::io::{IsTerminal, Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, Instant, SystemTime};
 use unicode_segmentation::UnicodeSegmentation;
@@ -23,7 +25,7 @@ use unicode_width::UnicodeWidthStr;
 
 const USAGE: &str = "mdsix: bat for markdown, with the pictures
 
-usage: mdsix [options] [FILE...]      (- or nothing reads stdin)
+usage: mdsix [options] [FILE | DIR | IMAGE | URL | github:OWNER/REPO]...      (- or nothing reads stdin)
 
   -P, --no-pager     print straight to the terminal, however long
   -p, --pager        always page (default: page when it doesn't fit)
@@ -32,13 +34,16 @@ usage: mdsix [options] [FILE...]      (- or nothing reads stdin)
       --no-images    text only; mermaid becomes box art
       --small-heads  headings as text, not pixels
       --kitty/--sixel  force the graphics protocol
+      --check-links  list local links and images that lead nowhere, and exit 1 if there are any
 
 pager: j k space b d u g G   ] [ next/previous heading   / n N search   q quit
+       o outline   l links   F files   ctrl-o or backspace goes back   e edit   + - = picture size   ? keys
        drag to select and copy (y copies again); double-click takes a word or a whole picture
        diagrams copy as mermaid, math as LaTeX, images as a link plus ASCII art (a turns art off)
        drag inside an image to cut out just that chunk, as ASCII art
+       s copies the selected art as a shell script instead, in colour, and playing if the image does
        animated images play; p pauses, and then so does the art in a selection
-       ctrl-click opens a link; shift-drag is your terminal's own selection
+       ctrl-click follows a link; shift-drag is your terminal's own selection
        reloads by itself when the file changes
 Piped, it passes the markdown through untouched.
 ";
@@ -54,6 +59,8 @@ struct Opts {
 
 struct Doc {
     path: Option<PathBuf>,
+    url: Option<String>,
+    zoom: f32,
     name: String,
     mtime: Option<SystemTime>,
     blocks: Vec<Block>,
@@ -71,6 +78,7 @@ fn mtime(p: &Option<PathBuf>) -> Option<SystemTime> {
 
 fn main() {
     let mut o = Opts { page: None, width: None, remote: false, images: true, big_heads: true, proto: None };
+    let mut check = false;
     let mut files = vec![];
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
@@ -78,6 +86,7 @@ fn main() {
             "-P" | "--no-pager" | "--paging=never" => o.page = Some(false),
             "-p" | "--pager" | "--paging=always" => o.page = Some(true),
             "-w" | "--width" => o.width = Some(args.next().and_then(|w| w.parse().ok()).filter(|w| *w >= 20).unwrap_or_else(|| die("--width wants a number, 20 or more"))),
+            "--check-links" => check = true,
             "--remote" => o.remote = true,
             "--no-images" => o.images = false,
             "--small-heads" => o.big_heads = false,
@@ -95,12 +104,23 @@ fn main() {
         }
         files.push("-".into());
     }
+    if check {
+        std::process::exit(check_links(&files));
+    }
     let mut texts = vec![];
     for f in &files {
-        let mut b = vec![];
-        let r = if f == "-" { std::io::stdin().read_to_end(&mut b).map(|_| ()) } else { std::fs::read(f).map(|d| b = d) };
-        r.unwrap_or_else(|e| die(&format!("{f}: {e}")));
-        texts.push(b);
+        let p = Path::new(f);
+        let r = if f == "-" {
+            let mut b = vec![];
+            std::io::stdin().read_to_end(&mut b).map(|_| b).map_err(|e| e.to_string())
+        } else if let Some(u) = nav::raw_url(f) {
+            pics::fetch(&u)
+        } else if p.is_dir() {
+            Ok(vec![])
+        } else {
+            std::fs::read(f).map_err(|e| e.to_string())
+        };
+        texts.push(r.unwrap_or_else(|e| die(&format!("{f}: {e}"))));
     }
     if !std::io::stdout().is_terminal() {
         let mut so = std::io::stdout().lock();
@@ -118,6 +138,7 @@ fn main() {
         }
     }
     let Some(saved) = tty::raw_mode() else { die("can't set up the terminal") };
+    let _ = SAVED.set(saved);
     let hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |i| {
         if !pics::QUIET.with(|q| q.get()) {
@@ -133,18 +154,18 @@ fn main() {
     }
     let mut code = 0;
     for (f, t) in files.iter().zip(texts) {
-        let path = (f != "-").then(|| PathBuf::from(f));
-        let base = path.as_ref().and_then(|p| p.parent()).map(|p| p.to_path_buf()).unwrap_or_default();
-        let mut d = Doc {
-            mtime: mtime(&path),
-            name: path.as_ref().map_or("stdin".into(), |p| p.display().to_string()),
-            path,
-            blocks: parse::parse(&String::from_utf8_lossy(&t)),
-            pics: Pics::new(host.cw, host.ch, th, base, o.remote),
-            rows: vec![],
+        let dir = Path::new(f).is_dir().then(|| PathBuf::from(f));
+        let mut d = if let Some(u) = nav::raw_url(f) {
+            Doc::new(None, Some(u), &t, &host, th, &o)
+        } else if dir.is_some() {
+            Doc::new(None, None, b"", &host, th, &o)
+        } else {
+            Doc::new((f != "-").then(|| PathBuf::from(f)), None, &t, &host, th, &o)
         };
         d.layout(&host, &o);
-        let r = if o.page.unwrap_or(d.rows.len() + 1 > host.rows) { pager(&mut d, &mut host, &o) } else { print(&mut d, &host) };
+        let picture = d.path.as_ref().is_some_and(|p| nav::is_image(p)); // selecting is the point, so page it
+        let page = o.page.unwrap_or(picture || d.rows.len() + 1 > host.rows) || dir.is_some();
+        let r = if page { pager(&mut d, &mut host, &o, dir) } else { print(&mut d, &host) };
         if !r {
             code = 130;
             break;
@@ -154,7 +175,50 @@ fn main() {
     std::process::exit(code);
 }
 
+static SAVED: std::sync::OnceLock<libc::termios> = std::sync::OnceLock::new();
+
+fn check_links(files: &[String]) -> i32 {
+    let mut bad = 0;
+    for f in files {
+        let p = Path::new(f);
+        for f in if p.is_dir() { nav::files(p) } else { vec![p.to_path_buf()] } {
+            match std::fs::read(&f) {
+                Ok(t) => {
+                    for l in nav::broken(&f, &parse::parse(&String::from_utf8_lossy(&t))) {
+                        println!("{l}");
+                        bad += 1;
+                    }
+                }
+                Err(e) => die(&format!("{}: {e}", f.display())),
+            }
+        }
+    }
+    (bad > 0) as i32
+}
+
 impl Doc {
+    fn new(path: Option<PathBuf>, url: Option<String>, text: &[u8], h: &Host, th: [u32; 18], o: &Opts) -> Doc {
+        let base = path.as_ref().and_then(|p| p.parent()).map(|p| p.to_path_buf()).unwrap_or_default();
+        let mut pics = Pics::new(h.cw, h.ch, th, base, o.remote);
+        pics.url = url.clone();
+        let mut d = Doc {
+            mtime: mtime(&path),
+            name: path.as_ref().map(|p| p.display().to_string()).or(url.clone()).unwrap_or("stdin".into()),
+            path, url, zoom: 1.0, blocks: vec![], pics, rows: vec![],
+        };
+        d.parse(text);
+        d
+    }
+    fn parse(&mut self, text: &[u8]) {
+        // a picture by itself is a page with one picture on it
+        if let Some(p) = self.path.as_ref().filter(|p| nav::is_image(p)) {
+            let n = p.file_name().unwrap_or_default().to_string_lossy().to_string();
+            self.pics.raw_names = true;
+            self.blocks = vec![Block::Para(vec![parse::Inl::Img { alt: n.clone(), src: n, w: None }], false)];
+            return;
+        }
+        self.blocks = parse::parse(&String::from_utf8_lossy(text));
+    }
     fn layout(&mut self, h: &Host, o: &Opts) {
         if h.graphics {
             let mut s = vec![];
@@ -162,7 +226,9 @@ impl Doc {
             self.pics.preload(s);
         }
         let w = o.width.unwrap_or(100).min(h.cols.saturating_sub(1)).max(10);
-        self.rows = Layout::new(&mut self.pics, h.graphics, w, h.rows.saturating_sub(3).max(4), o.big_heads).run(&self.blocks);
+        let mut l = Layout::new(&mut self.pics, h.graphics, w, h.rows.saturating_sub(3).max(4), o.big_heads);
+        l.zoom = self.zoom;
+        self.rows = l.run(&self.blocks);
     }
 }
 
@@ -203,7 +269,7 @@ fn row_text(r: &Row, find: &str, sel: Option<((usize, usize), Col)>) -> String {
     for (t, st) in &r.spans {
         let link = st.link.as_ref().filter(|l| !l.is_empty() && !l.starts_with('#'));
         if let Some(l) = link {
-            let l: String = l.chars().filter(|c| !c.is_control()).collect();
+            let l: String = l.chars().filter(|c| !layout::sneaky(*c)).collect();
             out += &format!("\x1b]8;;{l}\x1b\\");
         }
         let mut was = None;
@@ -285,7 +351,21 @@ fn print(d: &mut Doc, h: &Host) -> bool {
 
 // ---- pager ----
 
+const ENTER: &[u8] = b"\x1b[?1049h\x1b[?25l\x1b[?1002h\x1b[?1006h";
 const LEAVE: &[u8] = b"\x1b[?1002l\x1b[?1006l\x1b[?2026l\x1b[?25h\x1b[?1049l";
+
+fn clipboard(t: &str) {
+    use base64::Engine;
+    let b = base64::engine::general_purpose::STANDARD.encode(t);
+    tty::write_all(1, format!("\x1b]52;c;{b}\x1b\\").as_bytes());
+    // Terminal.app ignores that, and iTerm2 does until told otherwise
+    if cfg!(target_os = "macos") && std::env::var_os("SSH_TTY").is_none() {
+        if let Ok(mut c) = std::process::Command::new("pbcopy").stdin(std::process::Stdio::piped()).spawn() {
+            let _ = c.stdin.take().unwrap().write_all(t.as_bytes());
+            let _ = c.wait();
+        }
+    }
+}
 
 struct Pager {
     top: usize,
@@ -304,6 +384,17 @@ struct Pager {
     no_art: bool,
     artist: Option<Option<art::Artist>>,
     arts: HashMap<(usize, usize), Option<Rc<art::Art>>>, // by picture and frame
+    pick: Option<Pick>,
+    todo: Option<Todo>,
+    back: Vec<(Option<Doc>, usize)>, // where we came from; no Doc means elsewhere in this one
+    root: PathBuf, // what F lists
+}
+/// Things a key or a click asks for that need more than the pager to do.
+enum Todo {
+    Go(Go),
+    Back,
+    Edit,
+    Zoom(f32),
 }
 /// Picture, tinted, frame, rows from and to, columns from and to.
 type Strip = (usize, bool, usize, usize, usize, usize, usize);
@@ -317,14 +408,18 @@ struct Drag {
 }
 
 /// False if interrupted with ctrl-C.
-fn pager(d: &mut Doc, h: &mut Host, o: &Opts) -> bool {
+fn pager(d: &mut Doc, h: &mut Host, o: &Opts, dir: Option<PathBuf>) -> bool {
     let sig = tty::signals();
-    tty::write_all(1, b"\x1b[?1049h\x1b[?25l\x1b[?1002h\x1b[?1006h");
+    tty::write_all(1, ENTER);
     let mut p = Pager {
         top: 0, find: String::new(), typing: None, msg: String::new(), sent: HashMap::new(), weight: 0, drawn: HashMap::new(), strips: HashMap::new(),
         ids: (std::process::id() as usize & 0xfffff) << 11,
         shown: vec![], sel: None, drag: None, click: (Instant::now(), (0, 0), 0), no_art: false, artist: None, arts: HashMap::new(),
+        pick: None, todo: None, back: vec![], root: dir.clone().unwrap_or(".".into()),
     };
+    if dir.is_some() {
+        p.list_files();
+    }
     let (mut dirty, mut ack, mut ok) = (true, None::<Instant>, true);
     let (mut played, mut film) = (Instant::now(), None::<Duration>);
     let mut inbuf: Vec<u8> = vec![];
@@ -339,7 +434,7 @@ fn pager(d: &mut Doc, h: &mut Host, o: &Opts) -> bool {
         }
         // Animations wait for the terminal to finish the last frame, and at most 30 a second.
         let mut wait = if !inbuf.is_empty() || p.drag.as_ref().is_some_and(|d| d.edge.is_some()) { 25 } else { 400 };
-        if ack.is_none() && inbuf.is_empty() {
+        if ack.is_none() && inbuf.is_empty() && p.pick.is_none() {
             let soon = Duration::from_millis(33).saturating_sub(played.elapsed());
             if soon.is_zero() {
                 played = Instant::now();
@@ -389,7 +484,7 @@ fn pager(d: &mut Doc, h: &mut Host, o: &Opts) -> bool {
         if now.is_some() && now != d.mtime {
             if let Ok(t) = std::fs::read(d.path.as_ref().unwrap()) {
                 d.mtime = now;
-                d.blocks = parse::parse(&String::from_utf8_lossy(&t));
+                d.parse(&t);
                 d.pics.clear(true);
                 p.relayout(d, h, o);
                 p.msg = "reloaded".into();
@@ -408,8 +503,22 @@ fn pager(d: &mut Doc, h: &mut Host, o: &Opts) -> bool {
                 ack = None;
                 continue;
             }
+            if let Some(k) = &mut p.pick {
+                dirty = true;
+                if let Some(go) = k.key(&t, h.rows.saturating_sub(3)) {
+                    p.pick = None;
+                    p.shown.clear();
+                    p.todo = go.map(Todo::Go);
+                    if p.todo.is_none() && d.path.is_none() && d.url.is_none() && d.rows.is_empty() {
+                        break 'main; // nothing behind the list to go back to
+                    }
+                    p.act(d, h, o, sig);
+                }
+                continue;
+            }
             if t.starts_with(b"\x1b[<") {
                 dirty |= p.mouse(&t, d, h);
+                p.act(d, h, o, sig);
                 continue;
             }
             if t == b"\x03" && p.sel.is_none() {
@@ -420,6 +529,7 @@ fn pager(d: &mut Doc, h: &mut Host, o: &Opts) -> bool {
             if !p.key(&t, d, h) {
                 break 'main;
             }
+            p.act(d, h, o, sig);
         }
     }
     if h.kitty && h.graphics {
@@ -493,6 +603,28 @@ impl Pager {
                 self.no_art = !self.no_art;
                 self.msg = format!("images copy as {}", if self.no_art { "links only" } else { "links and ASCII art" });
             }
+            b"s" => self.copy_script(d),
+            b"o" | b"t" => {
+                let hs = nav::heads(&d.blocks);
+                let row = |b: usize| d.rows.iter().position(|r| r.block == b).unwrap_or(0);
+                let at = hs.iter().rposition(|h| row(h.2) <= self.top).unwrap_or(0);
+                let v = hs.iter().map(|h| (format!("{}{}", "  ".repeat(h.0 as usize - 1), h.1), Go::Row(row(h.2)))).collect();
+                self.pick = Some(Pick::new("outline", v, at));
+            }
+            b"l" => {
+                let v = nav::links(&d.blocks, false).into_iter().map(|(t, l)| (format!("{}  →  {l}", t.trim()), Go::Link(l))).collect();
+                self.pick = Some(Pick::new("links", v, 0));
+            }
+            b"F" => self.list_files(),
+            b"?" => {
+                let v = USAGE.lines().skip_while(|l| !l.starts_with("pager:")).map(|l| (l.replace("pager:", "      ").trim_start().to_string(), Go::Nowhere)).collect();
+                self.pick = Some(Pick::new("keys", v, 0));
+            }
+            b"\x0f" | b"\x7f" | b"\x08" => self.todo = Some(Todo::Back),
+            b"e" => self.todo = Some(Todo::Edit),
+            b"+" => self.todo = Some(Todo::Zoom(d.zoom * 1.25)),
+            b"-" => self.todo = Some(Todo::Zoom(d.zoom / 1.25)),
+            b"=" => self.todo = Some(Todo::Zoom(1.0)),
             b"p" => {
                 d.pics.paused = !d.pics.paused;
                 self.msg = if d.pics.paused { "paused" } else { "playing" }.into();
@@ -515,6 +647,148 @@ impl Pager {
         }
         self.top = self.top.min(max);
         true
+    }
+
+    // ---- getting around ----
+
+    fn list_files(&mut self) {
+        let v = nav::files(&self.root).into_iter().map(|p| (p.strip_prefix(&self.root).unwrap_or(&p).display().to_string(), Go::File(p.clone()))).collect();
+        self.pick = Some(Pick::new(&format!("markdown in {}", self.root.display()), v, 0));
+    }
+    fn act(&mut self, d: &mut Doc, h: &mut Host, o: &Opts, sig: i32) {
+        match self.todo.take() {
+            None | Some(Todo::Go(Go::Nowhere)) => {}
+            Some(Todo::Go(Go::Row(r))) => {
+                self.back.push((None, self.top));
+                self.top = r.min(d.rows.len().saturating_sub(h.rows.saturating_sub(1).max(1)));
+            }
+            Some(Todo::Go(Go::File(p))) => self.visit(p, "", d, h, o),
+            Some(Todo::Go(Go::Link(l))) => self.follow(&l, d, h, o),
+            Some(Todo::Back) => match self.back.pop() {
+                None => self.msg = "nowhere to go back to".into(),
+                Some((None, top)) => self.top = top.min(d.rows.len()),
+                Some((Some(old), top)) => {
+                    *d = old;
+                    (d.pics.cw, d.pics.ch) = (h.cw, h.ch); // the window may have changed meanwhile
+                    self.top = top;
+                    self.relayout(d, h, o);
+                }
+            },
+            Some(Todo::Zoom(z)) => {
+                d.zoom = z.clamp(0.2, 6.0);
+                d.pics.clear(false);
+                self.relayout(d, h, o);
+                self.msg = format!("pictures at {:.0}%", d.zoom * 100.0);
+            }
+            Some(Todo::Edit) => {
+                let Some(p) = &d.path else {
+                    self.msg = "no file to edit".into();
+                    return;
+                };
+                let ed = ["VISUAL", "EDITOR"].iter().filter_map(|v| std::env::var(v).ok()).find(|v| !v.trim().is_empty()).unwrap_or("vi".into());
+                let mut w = ed.split_whitespace();
+                // a name starting with - must not read as an option
+                let p = if p.to_string_lossy().starts_with('-') { Path::new(".").join(p) } else { p.clone() };
+                tty::write_all(1, LEAVE);
+                tty::restore(SAVED.get().unwrap());
+                let r = std::process::Command::new(w.next().unwrap()).args(w).arg(p).status();
+                tty::raw_mode();
+                tty::write_all(1, ENTER);
+                while tty::read(sig, &mut [0; 64]) > 0 {} // ctrl-c in there was not meant for us
+                let was = (h.cw, h.ch);
+                h.measure();
+                if was != (h.cw, h.ch) {
+                    d.pics.clear(false);
+                    (d.pics.cw, d.pics.ch) = (h.cw, h.ch);
+                }
+                self.relayout(d, h, o);
+                if let Err(e) = r {
+                    self.msg = format!("{ed}: {e}");
+                }
+            }
+        }
+    }
+    fn follow(&mut self, l: &str, d: &mut Doc, h: &Host, o: &Opts) {
+        if let Some(a) = l.strip_prefix('#') {
+            return self.anchor(a, d, h, true);
+        }
+        let (p, a) = l.split_once('#').unwrap_or((l, ""));
+        if l.starts_with("http://") || l.starts_with("https://") || l.starts_with("mailto:") {
+            return self.browse(l);
+        }
+        // a relative link on a downloaded page is on the same site
+        if let Some(u) = &d.url {
+            let u = nav::join(u, p);
+            if !nav::is_md(Path::new(&u)) {
+                return self.browse(&u);
+            }
+            match pics::fetch(&u) {
+                Ok(t) => self.enter(Doc::new(None, Some(u), &t, h, d.pics.th, o), a, d, h, o),
+                Err(e) => self.msg = format!("{u}: {e}"),
+            }
+            return;
+        }
+        let p = String::from_utf8_lossy(&pics::unescape(p)).to_string();
+        let p = d.path.as_ref().and_then(|d| d.parent()).unwrap_or(Path::new("")).join(p);
+        if p.is_dir() {
+            self.root = p;
+            self.list_files();
+        } else {
+            self.visit(p, a, d, h, o);
+        }
+    }
+    /// Open a local file here, if it's something we can show. Nothing is ever run.
+    fn visit(&mut self, p: PathBuf, a: &str, d: &mut Doc, h: &Host, o: &Opts) {
+        if !nav::is_md(&p) && !nav::is_image(&p) {
+            self.msg = format!("not markdown: {}", p.display());
+            return;
+        }
+        match pics::slurp(&p) {
+            Ok(t) => self.enter(Doc::new(Some(p), None, &t, h, d.pics.th, o), a, d, h, o),
+            Err(e) => self.msg = format!("{}: {e}", p.display()),
+        }
+    }
+    fn enter(&mut self, new: Doc, a: &str, d: &mut Doc, h: &Host, o: &Opts) {
+        let mut old = std::mem::replace(d, new);
+        old.pics.clear(true);
+        if !old.rows.is_empty() {
+            self.back.push((Some(old), self.top));
+        }
+        self.top = 0;
+        self.relayout(d, h, o);
+        if !a.is_empty() {
+            self.anchor(a, d, h, false);
+        }
+    }
+    fn anchor(&mut self, a: &str, d: &Doc, h: &Host, remember: bool) {
+        let hs = nav::heads(&d.blocks);
+        let a = String::from_utf8_lossy(&pics::unescape(a)).to_lowercase();
+        let row = nav::slugs(&hs).iter().position(|s| *s == a).and_then(|i| d.rows.iter().position(|r| r.block == hs[i].2));
+        let Some(row) = row else {
+            self.msg = format!("no heading #{a}");
+            return;
+        };
+        if remember {
+            self.back.push((None, self.top));
+        }
+        self.top = row.min(d.rows.len().saturating_sub(h.rows.saturating_sub(1).max(1)));
+    }
+    /// Hand a link to the desktop. Only kinds that open a browser or mail: file: or a custom scheme could start anything.
+    fn browse(&mut self, u: &str) {
+        if !["http://", "https://", "mailto:"].iter().any(|p| u.starts_with(p)) || u.contains(layout::sneaky) {
+            self.msg = format!("won't open {u}");
+            return;
+        }
+        use std::process::{Command, Stdio};
+        let cmd = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
+        let r = Command::new(cmd).arg(u).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+        self.msg = match r {
+            Ok(mut c) => {
+                std::thread::spawn(move || c.wait()); // no zombies
+                format!("opening {u}")
+            }
+            Err(_) => format!("no {cmd} here"),
+        };
     }
 
     // ---- mouse ----
@@ -630,13 +904,8 @@ impl Pager {
             at += t.width();
             (at > col).then(|| st.link.clone())
         });
-        let Some(u) = url.flatten() else { return };
-        if ["http://", "https://", "mailto:"].iter().any(|p| u.starts_with(p)) {
-            use std::process::{Command, Stdio};
-            let r = Command::new("xdg-open").arg(&*u).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
-            self.msg = if r.is_ok() { format!("opening {u}") } else { "no xdg-open here".into() };
-        } else {
-            self.msg = format!("link: {u}");
+        if let Some(u) = url.flatten() {
+            self.todo = Some(Todo::Go(Go::Link(u.to_string())));
         }
     }
     fn art(&mut self, pics: &mut Pics, p: usize) -> Option<Rc<art::Art>> {
@@ -654,7 +923,6 @@ impl Pager {
         a
     }
     fn copy(&mut self, d: &mut Doc) {
-        use base64::Engine;
         let Some(s) = self.sel else { return };
         let on: HashSet<usize> = select::spots(&d.rows, &d.pics, Some(s)).iter().map(|s| s.2).collect();
         let arts: HashMap<usize, Rc<art::Art>> = on.iter().filter_map(|&p| Some((p, self.art(&mut d.pics, p)?))).collect();
@@ -663,8 +931,7 @@ impl Pager {
             self.msg = "nothing but blank there".into();
             return;
         }
-        let b = base64::engine::general_purpose::STANDARD.encode(&t);
-        tty::write_all(1, format!("\x1b]52;c;{b}\x1b\\").as_bytes());
+        clipboard(&t);
         let n = |c: usize, one: &str| match c {
             0 => String::new(),
             1 => format!(" + 1 {one}"),
@@ -681,7 +948,53 @@ impl Pager {
         }
     }
 
+    /// The selected part of one image, as something to paste into a shell.
+    fn copy_script(&mut self, d: &mut Doc) {
+        let on = select::spots(&d.rows, &d.pics, self.sel);
+        let Some(&spot) = on.iter().find(|s| self.has_art(&d.pics, s.2)) else {
+            self.msg = "select some of an image first".into();
+            return;
+        };
+        let p = spot.2;
+        let (w, cols, rows, cw, ch, fg, bg) = (d.pics.all[p].w, d.pics.all[p].cols, d.pics.all[p].rows, d.pics.cw, d.pics.ch, d.pics.th[16], d.pics.th[17]);
+        let parts: Vec<_> = (0..rows).map(|k| select::part(self.sel, spot, cols, spot.0 + k)).collect();
+        let Some(who) = self.artist.get_or_insert_with(art::Artist::new) else { return };
+        d.pics.pixels(p);
+        let reel = d.pics.reel(p);
+        let cores = std::thread::available_parallelism().map_or(2, |n| n.get());
+        let pics = &d.pics;
+        let frames: Vec<(art::Art, u64)> = std::thread::scope(|s| {
+            let who = &*who;
+            let px: Vec<(&[u32], u64)> = reel.iter().map(|&(f, ms)| (pics.frame(p, f), ms)).collect();
+            let hs: Vec<_> = px.chunks(px.len().div_ceil(cores)).map(|c| c.to_vec()).map(|c| s.spawn(move || c.into_iter().map(|(px, ms)| (who.draw(px, w, cw, ch, fg, bg), ms)).collect::<Vec<_>>())).collect();
+            hs.into_iter().flat_map(|h| h.join().unwrap()).collect()
+        });
+        let frames: Vec<_> = frames.into_iter().map(|f| (Rc::new(f.0), f.1)).collect();
+        let name = match &d.pics.all[p].src {
+            Src::File(f) if !f.starts_with("data:") => f.rsplit('/').next().unwrap_or("").to_string(),
+            _ => String::new(),
+        };
+        let t = art::script(&frames, &parts, &name, 200_000); // terminals drop clipboards much bigger than this
+        clipboard(&t);
+        self.msg = format!("copied a {} KB shell script{}", t.len().div_ceil(1024), if frames.len() > 1 { "; it moves" } else { "" });
+    }
+
     fn paint(&mut self, d: &mut Doc, h: &Host) {
+        if let Some(k) = &mut self.pick {
+            let mut out: Vec<u8> = b"\x1b[?2026h".to_vec();
+            if h.kitty && h.graphics {
+                out.extend(b"\x1b_Ga=d,d=a,q=2\x1b\\");
+            }
+            let page = h.rows.saturating_sub(1).max(1);
+            let l = k.lines(h.cols, page);
+            for i in 0..page {
+                out.extend(format!("\x1b[{};1H\x1b[0m\x1b[2K{}", i + 1, l.get(i).map_or("", |s| s)).bytes());
+            }
+            let st = nav::clip("type to filter   ↑ ↓ enter   esc", h.cols.saturating_sub(1));
+            out.extend(format!("\x1b[{};1H\x1b[0;2m\x1b[2K{st}\x1b[0m\x1b[?2026l\x1b[5n", h.rows).bytes());
+            tty::write_all(1, &out);
+            return;
+        }
         let page = h.rows.saturating_sub(1).max(1);
         self.top = self.top.min(d.rows.len().saturating_sub(page));
         let vis = &d.rows[self.top..(self.top + page).min(d.rows.len())];
@@ -725,7 +1038,7 @@ impl Pager {
         }
         let mut placed = 0;
         let mut drew = vec![];
-        if self.weight > 192 << 20 {
+        if self.weight > sixels::budget(192 << 20) {
             // a long film: start over rather than fill up the terminal, or us
             self.weight = 0;
             self.strips.clear();
@@ -852,11 +1165,11 @@ impl Pager {
             Some(q) => format!("/{q}▏"),
             None => {
                 let pct = if d.rows.len() <= page { 100 } else { self.top * 100 / (d.rows.len() - page) };
-                let m = if self.msg.is_empty() { "/ search  ] [ headings  q quit" } else { &self.msg };
+                let m = if self.msg.is_empty() { "/ search  o outline  l links  ? keys  q quit" } else { &self.msg };
                 format!("{}  {pct}%  {m}", d.name)
             }
         };
-        let st: String = st.chars().filter(|c| !c.is_control()).take(h.cols.saturating_sub(1)).collect();
+        let st: String = nav::clip(&st, h.cols.saturating_sub(1));
         out.extend(format!("\x1b[{};1H\x1b[0;2m\x1b[2K{st}\x1b[0m\x1b[?2026l\x1b[5n", h.rows).bytes());
         tty::write_all(1, &out);
     }
